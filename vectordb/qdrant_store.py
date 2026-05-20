@@ -151,3 +151,25 @@ class QdrantStore(BaseVectorStore):
         for collection in COLLECTIONS:
             await self.delete_by_filter(collection, {"repo_id": repo_id})
         logger.info(f"Deleted all chunks for repo: {repo_id}")
+
+    async def scroll_all(self, collection: str, batch_size: int = 1000) -> list:
+        """Scroll all payloads in a collection for BM25 pre-building."""
+        client = await self._get_client()
+        col_name = self._col(collection)
+        all_payloads = []
+        offset = None
+        try:
+            while True:
+                records, offset = await client.scroll(
+                    collection_name=col_name,
+                    limit=batch_size,
+                    offset=offset,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                all_payloads.extend(r.payload or {} for r in records)
+                if offset is None:
+                    break
+        except Exception as e:
+            logger.warning(f"scroll_all failed for {col_name}: {e}")
+        return all_payloads

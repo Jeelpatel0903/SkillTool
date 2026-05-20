@@ -17,7 +17,6 @@ from vectordb import get_vector_store
 from retrieval.hybrid_search import HybridSearch
 from retrieval.reranker import Reranker
 from retrieval.query_router import QueryRouter
-from retrieval.context_builder import build_rich_context
 from utils.logger import get_logger
 import interface.rest_api as api_module
 
@@ -36,17 +35,57 @@ async def lifespan(application: FastAPI):
     store = get_vector_store(config["vectordb"], embedder.dimensions)
     await store.ensure_collections(embedder.dimensions)
 
+    reranker_model = config.get("retrieval", {}).get("reranker_model")
     search = HybridSearch(
         vector_store=store,
         embedder=embedder,
         alpha=config["retrieval"]["hybrid_alpha"],
     )
 
-    # Inject into REST API module
+    # Inject core components into REST API module
     api_module.search_engine = search
     api_module.vector_store = store
     api_module.query_router = QueryRouter()
-    api_module.reranker = Reranker(config["retrieval"].get("rerank_top_k", 10))
+    api_module.reranker = Reranker(
+        model_name=reranker_model,
+        top_k=config["retrieval"].get("rerank_top_k", 10),
+    )
+
+    # Initialize graph store
+    try:
+        from graph.graph_store import GraphStore
+        cache_path = config.get("cache", {}).get("db_path", ".rag_cache.db")
+        graph_db = cache_path.replace(".db", "_graph.db")
+        graph_store = GraphStore(graph_db)
+        api_module.graph_store = graph_store
+        logger.info("Graph store initialized")
+    except Exception as e:
+        logger.warning(f"Graph store not available: {e}")
+
+    # Initialize diff analyzer
+    try:
+        from knowledge.diff_analyzer import DiffAnalyzer
+        diff_analyzer = DiffAnalyzer(config.get("knowledge", {}), store, embedder)
+        api_module.diff_analyzer = diff_analyzer
+        logger.info("Diff analyzer initialized")
+    except Exception as e:
+        logger.warning(f"Diff analyzer not available: {e}")
+
+    # Register webhook router
+    try:
+        from interface.webhook import router as webhook_router
+        from interface.rest_api import app as rest_app
+        rest_app.include_router(webhook_router)
+        logger.info("Webhook router registered")
+    except Exception as e:
+        logger.warning(f"Webhook router not available: {e}")
+
+    # Pre-build full BM25 index at startup (non-fatal if empty/unavailable)
+    try:
+        await search.build_full_bm25_index("code_chunks")
+        logger.info("BM25 index pre-built at startup")
+    except Exception as e:
+        logger.warning(f"BM25 pre-build skipped (non-fatal): {e}")
 
     logger.info("RAG Engine server ready")
     yield

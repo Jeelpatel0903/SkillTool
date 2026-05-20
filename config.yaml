@@ -13,6 +13,8 @@ ingestion:
   max_workers: 8
   chunk_size: 1500
   chunk_overlap: 200
+  deduplicate: true
+  dedup_threshold: 0.98
   exclude_patterns:
     - "*.min.js"
     - "*.min.css"
@@ -65,6 +67,7 @@ retrieval:
   rerank_top_k: 10
   context_max_tokens: 3000
   hybrid_alpha: 0.7
+  reranker_model: null  # Set to "cross-encoder/ms-marco-MiniLM-L-6-v2" to enable cross-encoder reranking
 
 server:
   host: "0.0.0.0"
@@ -72,3 +75,11 @@ server:
 
 cache:
   db_path: ".rag_cache.db"
+  query_ttl_seconds: 3600
+
+webhooks:
+  github_secret_env: "GITHUB_WEBHOOK_SECRET"
+  gitlab_secret_env: "GITLAB_WEBHOOK_SECRET"
+  auto_reindex_branches:
+    - "main"
+    - "master"

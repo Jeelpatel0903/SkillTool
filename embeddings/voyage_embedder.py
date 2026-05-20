@@ -2,6 +2,7 @@ from typing import List
 
 from .base_embedder import BaseEmbedder
 from utils.logger import get_logger
+from utils.retry import with_retry
 
 logger = get_logger(__name__)
 
@@ -24,6 +25,7 @@ class VoyageEmbedder(BaseEmbedder):
     def dimensions(self) -> int:
         return _DIMS.get(self._model, 1024)
 
+    @with_retry(max_attempts=3, base_delay=2.0)
     async def embed_batch(self, texts: List[str]) -> List[List[float]]:
         client = self._get_client()
         result = await client.embed(texts, model=self._model, input_type="document")

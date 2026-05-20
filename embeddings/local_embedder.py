@@ -5,6 +5,7 @@ import httpx
 
 from .base_embedder import BaseEmbedder
 from utils.logger import get_logger
+from utils.retry import with_retry
 
 logger = get_logger(__name__)
 
@@ -19,6 +20,7 @@ class LocalEmbedder(BaseEmbedder):
     def dimensions(self) -> int:
         return self._dims
 
+    @with_retry(max_attempts=3, base_delay=1.0)
     async def embed_batch(self, texts: List[str]) -> List[List[float]]:
         async with httpx.AsyncClient(timeout=120.0) as client:
             tasks = [self._embed_one(client, text) for text in texts]

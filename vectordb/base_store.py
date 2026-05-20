@@ -49,3 +49,7 @@ class BaseVectorStore(ABC):
     async def delete_repo(self, repo_id: str):
         """Remove all points belonging to a repo_id."""
         ...
+
+    async def scroll_all(self, collection: str, batch_size: int = 1000) -> List[dict]:
+        """Scroll all payloads in a collection (for BM25 pre-build). Override in subclasses."""
+        return []
