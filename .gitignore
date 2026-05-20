@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.pyo
+.env
+.rag_cache.db
+chroma_data/
+qdrant_storage/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
