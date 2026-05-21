@@ -11,7 +11,10 @@ from interface.auth import verify_api_key
 from interface.metrics import get_metrics_response, inc, metrics_middleware
 from interface.rate_limiter import RateLimiter
 from interface.schemas import (
-    ChunkResult, IngestRequest, IngestResponse, QueryRequest, QueryResponse, StatusResponse,
+    AnalyticsResponse, ChunkResult, DiagramResponse, FileMetricsSchema,
+    FunctionMetricsSchema, HealthReportResponse, IngestRequest, IngestResponse,
+    QueryRequest, QueryResponse, ReviewRequest, ReviewResponse, StatusResponse,
+    TechDebtItemSchema, WatchRequest, WatchStatusResponse,
 )
 from retrieval.context_builder import build_rich_context
 from retrieval.query_router import QueryRouter
@@ -21,7 +24,7 @@ from utils.query_cache import QueryCache
 
 logger = get_logger(__name__)
 
-app = FastAPI(title="Codebase RAG Engine", version="2.0.0")
+app = FastAPI(title="Codebase RAG Engine", version="3.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 app.middleware("http")(metrics_middleware)
 
@@ -30,6 +33,9 @@ search_engine = None
 vector_store = None
 graph_store = None
 diff_analyzer = None
+query_expander = None
+code_reviewer = None
+analytics_engine = None
 query_router = QueryRouter()
 reranker = Reranker()
 query_cache = QueryCache()
@@ -86,15 +92,23 @@ async def query_codebase(request: Request, body: QueryRequest):
     if not body.include_tests:
         filter_dict["is_test"] = False
 
+    # Optionally expand query with semantic variations
+    queries = [body.query]
+    if body.expand_query and query_expander:
+        queries = await query_expander.expand(body.query)
+
     all_results = []
-    for collection in collections:
-        results = await search_engine.search(
-            query=body.query,
-            collection=collection,
-            top_k=body.top_k,
-            filter=filter_dict or None,
-        )
-        all_results.extend(results)
+    seen_ids: set = set()
+    for q in queries:
+        for collection in collections:
+            results = await search_engine.search(
+                query=q, collection=collection,
+                top_k=body.top_k, filter=filter_dict or None,
+            )
+            for r in results:
+                if id(r) not in seen_ids:
+                    seen_ids.add(id(r))
+                    all_results.append(r)
 
     all_results = reranker.rerank(body.query, all_results, body.top_k)
     rich = build_rich_context(all_results, max_tokens=body.context_max_tokens)
@@ -105,6 +119,7 @@ async def query_codebase(request: Request, body: QueryRequest):
         chunks=rich["chunks"],
         tokens_used=rich["tokens_used"],
         query_type=query_type.value,
+        expanded_queries=queries if len(queries) > 1 else [],
     )
     # Cache result
     try:
@@ -264,6 +279,161 @@ async def diff_summary(body: dict):
     base = body.get("base", "HEAD~1")
     summary = await diff_analyzer.summarize_diff(repo_path, base)
     return {"summary": summary}
+
+
+# ---------------------------------------------------------------------------
+# Background tasks
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Analytics endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/analytics/{repo_id}", response_model=AnalyticsResponse, dependencies=[Depends(verify_api_key)])
+async def get_analytics(repo_id: str, repo_path: str, file_path: Optional[str] = None):
+    try:
+        from analytics.complexity import ComplexityAnalyzer
+        from analytics.tech_debt import TechDebtScorer
+        from analytics.hotspots import HotspotDetector
+        analyzer = ComplexityAnalyzer()
+        scorer = TechDebtScorer()
+        detector = HotspotDetector()
+
+        if file_path:
+            from pathlib import Path
+            fm = analyzer.analyze_file(Path(file_path))
+            file_metrics = [fm] if fm else []
+        else:
+            file_metrics = analyzer.analyze_repo(repo_path)
+
+        debt = scorer.score_repo(repo_id, file_metrics, repo_path)
+        hotspots = detector.detect(repo_path, file_metrics, top_n=10)
+        top_complex = sorted(file_metrics, key=lambda f: f.max_complexity, reverse=True)[:5]
+
+        return AnalyticsResponse(
+            repo_id=repo_id,
+            files_analyzed=len(file_metrics),
+            debt_score=debt.total_debt_score,
+            debt_summary=debt.summary,
+            hotspots=[{"file": h.file, "score": h.hotspot_score, "complexity": h.complexity_score,
+                       "changes": h.change_frequency} for h in hotspots],
+            top_complex_files=[
+                FileMetricsSchema(
+                    file=f.file, language=f.language, total_lines=f.total_lines,
+                    function_count=f.function_count, avg_complexity=f.avg_complexity,
+                    max_complexity=f.max_complexity,
+                    functions=[FunctionMetricsSchema(
+                        name=fn.name, start_line=fn.start_line, end_line=fn.end_line,
+                        cyclomatic_complexity=fn.cyclomatic_complexity,
+                        nesting_depth=fn.nesting_depth, line_count=fn.line_count,
+                        cognitive_complexity=fn.cognitive_complexity,
+                    ) for fn in f.functions[:5]],
+                ) for f in top_complex
+            ],
+            debt_items=[TechDebtItemSchema(**vars(i)) for i in debt.items[:50]],
+        )
+    except Exception as e:
+        logger.error(f"Analytics failed: {e}")
+        raise HTTPException(500, f"Analytics error: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Diagram endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/diagram/{repo_id}", response_model=DiagramResponse, dependencies=[Depends(verify_api_key)])
+async def get_diagram(
+    repo_id: str,
+    diagram_type: str = "dependency",
+    symbol: Optional[str] = None,
+    max_nodes: int = 50,
+):
+    if graph_store is None:
+        raise HTTPException(503, "Graph store not initialized")
+    from visualization.diagram_generator import DiagramGenerator
+    gen = DiagramGenerator(graph_store)
+    mermaid = gen.generate(repo_id, diagram_type=diagram_type, symbol=symbol, max_nodes=max_nodes)
+    return DiagramResponse(repo_id=repo_id, diagram_type=diagram_type, mermaid=mermaid)
+
+
+# ---------------------------------------------------------------------------
+# Code review endpoints
+# ---------------------------------------------------------------------------
+
+@app.post("/review", response_model=ReviewResponse, dependencies=[Depends(verify_api_key)])
+async def review_code(body: ReviewRequest):
+    if code_reviewer is None:
+        raise HTTPException(503, "Code reviewer not initialized. Ensure ANTHROPIC_API_KEY is set.")
+    result = await code_reviewer.review(
+        code_content=body.code_content, file_path=body.file_path,
+        repo_id=body.repo_id, language=body.language,
+    )
+    return ReviewResponse(**result)
+
+
+# ---------------------------------------------------------------------------
+# Watch mode endpoints
+# ---------------------------------------------------------------------------
+
+@app.post("/watch/start", dependencies=[Depends(verify_api_key)])
+async def watch_start(body: WatchRequest):
+    from utils.watcher import RepoWatcher, register_watcher, get_watcher
+    if get_watcher(body.repo_id):
+        return {"message": f"Already watching {body.repo_id}"}
+
+    def pipeline_factory():
+        import yaml
+        from ingestion.pipeline import IngestionPipeline
+        from utils.cache import IndexCache
+        with open(os.getenv("RAG_CONFIG_PATH", "config.yaml")) as f:
+            cfg = yaml.safe_load(f)
+        cache = IndexCache(cfg.get("cache", {}).get("db_path", ".rag_cache.db"))
+        return IngestionPipeline(
+            repo_id=body.repo_id, repo_path=body.repo_path,
+            embedder=search_engine._embedder, vector_store=vector_store, cache=cache,
+            chunk_size=cfg["ingestion"]["chunk_size"],
+            chunk_overlap=cfg["ingestion"]["chunk_overlap"],
+            batch_size=cfg["ingestion"]["batch_size"],
+            max_workers=cfg["ingestion"]["max_workers"],
+            exclude_patterns=cfg["ingestion"]["exclude_patterns"],
+        )
+
+    loop = asyncio.get_event_loop()
+    watcher = RepoWatcher(body.repo_id, body.repo_path, pipeline_factory)
+    watcher.start(loop)
+    register_watcher(body.repo_id, watcher)
+    return {"message": f"Started watching {body.repo_id} at {body.repo_path}"}
+
+
+@app.post("/watch/stop", dependencies=[Depends(verify_api_key)])
+async def watch_stop(body: WatchRequest):
+    from utils.watcher import stop_watcher, get_watcher
+    if not get_watcher(body.repo_id):
+        raise HTTPException(404, f"Not currently watching {body.repo_id}")
+    stop_watcher(body.repo_id)
+    return {"message": f"Stopped watching {body.repo_id}"}
+
+
+@app.get("/watch/status", response_model=WatchStatusResponse)
+async def watch_status():
+    from utils.watcher import list_watching
+    return WatchStatusResponse(watching=list_watching())
+
+
+# ---------------------------------------------------------------------------
+# Health report endpoints
+# ---------------------------------------------------------------------------
+
+@app.get("/report/{repo_id}", response_model=HealthReportResponse, dependencies=[Depends(verify_api_key)])
+async def get_health_report(repo_id: str, repo_path: str, format: str = "markdown"):
+    from reports.health_report import HealthReportGenerator
+    gen = HealthReportGenerator(graph_store=graph_store, vector_store=vector_store)
+    report = await gen.generate(repo_id, repo_path)
+    content = report.to_markdown() if format != "json" else json.dumps(report.to_dict(), indent=2)
+    return HealthReportResponse(
+        repo_id=repo_id, generated_at=report.generated_at,
+        format=format, content=content,
+    )
 
 
 # ---------------------------------------------------------------------------
