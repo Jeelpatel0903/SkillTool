@@ -25,6 +25,9 @@ _router = QueryRouter()
 _config: dict = {}
 _graph_store = None
 _diff_analyzer = None
+_code_reviewer = None
+_summarizer = None
+_query_expander = None
 
 
 def _get_search() -> HybridSearch:
@@ -34,7 +37,7 @@ def _get_search() -> HybridSearch:
 
 
 async def _init(config_path: str = "config.yaml"):
-    global _search, _config, _graph_store, _diff_analyzer
+    global _search, _config, _graph_store, _diff_analyzer, _code_reviewer, _summarizer, _query_expander
     with open(config_path) as f:
         _config = yaml.safe_load(f)
 
@@ -64,6 +67,30 @@ async def _init(config_path: str = "config.yaml"):
         logger.info("Diff analyzer initialized")
     except Exception as e:
         logger.warning(f"Diff analyzer not available: {e}")
+
+    # Initialize code reviewer
+    try:
+        from knowledge.code_reviewer import CodeReviewer
+        _code_reviewer = CodeReviewer(_config.get("knowledge", {}), _search, _reranker)
+        logger.info("Code reviewer initialized")
+    except Exception as e:
+        logger.warning(f"Code reviewer not available: {e}")
+
+    # Initialize summarizer
+    try:
+        from knowledge.summarizer import CodeSummarizer
+        _summarizer = CodeSummarizer(_config.get("knowledge", {}), embedder, store)
+        logger.info("Code summarizer initialized")
+    except Exception as e:
+        logger.warning(f"Code summarizer not available: {e}")
+
+    # Initialize query expander
+    try:
+        from retrieval.query_expander import QueryExpander
+        _query_expander = QueryExpander(_config.get("knowledge", {}))
+        logger.info("Query expander initialized")
+    except Exception as e:
+        logger.warning(f"Query expander not available: {e}")
 
     # Pre-build BM25 index
     try:
@@ -429,6 +456,133 @@ async def suggest_related_code(
         context,
     ]
     return "\n".join(lines)
+
+
+@mcp.tool()
+async def review_code(
+    code_content: str,
+    file_path: str = "unknown",
+    repo_id: Optional[str] = None,
+) -> str:
+    """AI-powered code review: checks for bugs, anti-patterns, security issues, and improvements.
+
+    Args:
+        code_content: The source code to review
+        file_path: Optional file path (helps detect language)
+        repo_id: Optional — include codebase context in the review
+    """
+    if _code_reviewer is None:
+        return "Code reviewer not initialized. Ensure ANTHROPIC_API_KEY is set."
+    result = await _code_reviewer.review(code_content, file_path, repo_id)
+    return result["review"]
+
+
+@mcp.tool()
+async def get_summary(
+    file_path: str,
+    symbol_name: str,
+    repo_id: str,
+) -> str:
+    """Get an AI-generated plain-English summary of a specific function or class.
+
+    Args:
+        file_path: Path to the file containing the symbol
+        symbol_name: Function or class name
+        repo_id: Repository identifier
+    """
+    if _summarizer is None:
+        return "Summarizer not initialized."
+    summary = await _summarizer.get_summary(file_path, symbol_name, repo_id)
+    if summary:
+        return f"**{symbol_name}** ({file_path}):\n\n{summary}"
+    return f"No summary found for '{symbol_name}'. Run: python main.py summarize --repo-id {repo_id}"
+
+
+@mcp.tool()
+async def generate_diagram(
+    repo_id: str,
+    diagram_type: str = "dependency",
+    symbol: Optional[str] = None,
+    max_nodes: int = 40,
+) -> str:
+    """Generate a Mermaid diagram of the codebase architecture or dependency graph.
+
+    Args:
+        repo_id: Repository identifier
+        diagram_type: "dependency" | "callgraph" | "architecture"
+        symbol: Optional symbol name to center callgraph on
+        max_nodes: Maximum nodes to render (default 40)
+    """
+    if _graph_store is None:
+        return "Graph store not initialized. Re-index with graph extraction first."
+    from visualization.diagram_generator import DiagramGenerator
+    gen = DiagramGenerator(_graph_store)
+    return gen.generate(repo_id, diagram_type=diagram_type, symbol=symbol, max_nodes=max_nodes)
+
+
+@mcp.tool()
+async def get_code_quality(
+    repo_id: str,
+    repo_path: str,
+    file_path: Optional[str] = None,
+) -> str:
+    """Analyze code quality metrics: cyclomatic complexity, tech debt score, hotspots.
+
+    Args:
+        repo_id: Repository identifier
+        repo_path: Local path to the repository
+        file_path: Optional — analyze only this specific file
+    """
+    try:
+        from analytics.complexity import ComplexityAnalyzer
+        from analytics.tech_debt import TechDebtScorer
+        from pathlib import Path
+        analyzer = ComplexityAnalyzer()
+        scorer = TechDebtScorer()
+
+        if file_path:
+            metrics = analyzer.analyze_file(Path(file_path))
+            file_metrics = [metrics] if metrics else []
+        else:
+            file_metrics = analyzer.analyze_repo(repo_path)[:20]
+
+        if not file_metrics:
+            return "No analyzable files found."
+
+        debt = scorer.score_repo(repo_id, file_metrics, repo_path)
+        lines = [
+            f"**Code Quality: {repo_id}**",
+            f"- Files analyzed: {len(file_metrics)}",
+            f"- Tech debt score: {debt.total_debt_score:.1f}/100",
+            f"- Debt items: {debt.summary['total']} ({debt.summary['high']} high, {debt.summary['medium']} medium)",
+            "",
+            "**Top complex files:**",
+        ]
+        for fm in sorted(file_metrics, key=lambda f: f.max_complexity, reverse=True)[:5]:
+            lines.append(f"  - {Path(fm.file).name}: CC={fm.max_complexity}, {fm.function_count} functions")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Analytics error: {e}"
+
+
+@mcp.tool()
+async def get_health_report(
+    repo_id: str,
+    repo_path: str,
+) -> str:
+    """Generate a comprehensive codebase health report (quality, deps, hotspots, recommendations).
+
+    Args:
+        repo_id: Repository identifier
+        repo_path: Local path to the repository
+    """
+    from reports.health_report import HealthReportGenerator
+    gen = HealthReportGenerator(
+        graph_store=_graph_store,
+        vector_store=_search._store if _search else None,
+    )
+    report = await gen.generate(repo_id, repo_path)
+    return report.to_markdown()
 
 
 if __name__ == "__main__":

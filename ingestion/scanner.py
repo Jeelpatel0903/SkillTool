@@ -26,9 +26,15 @@ _PRIORITY_PATTERNS = [
 ]
 
 SUPPORTED_EXTENSIONS = {
-    ".py", ".cs", ".ts", ".tsx", ".js", ".jsx",
-    ".java", ".go", ".rs", ".rb", ".php",
+    ".py", ".cs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".java", ".go", ".rs", ".rb", ".rake", ".php",
+    ".kt", ".kts", ".swift",
+    ".c", ".cpp", ".cc", ".cxx", ".h", ".hpp",
     ".sql", ".yaml", ".yml", ".json", ".toml",
+    ".html", ".htm", ".jinja", ".jinja2", ".j2",
+    ".css", ".scss", ".sass", ".less",
+    ".vue", ".svelte",
+    ".sh", ".bash", ".zsh", ".fish",
     ".md", ".txt",
 }
 

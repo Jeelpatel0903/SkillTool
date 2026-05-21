@@ -71,6 +71,31 @@ async def lifespan(application: FastAPI):
     except Exception as e:
         logger.warning(f"Diff analyzer not available: {e}")
 
+    # Initialize query expander
+    try:
+        from retrieval.query_expander import QueryExpander
+        api_module.query_expander = QueryExpander(config.get("knowledge", {}), query_cache=None)
+        logger.info("Query expander initialized")
+    except Exception as e:
+        logger.warning(f"Query expander not available: {e}")
+
+    # Initialize code reviewer
+    try:
+        from knowledge.code_reviewer import CodeReviewer
+        reranker_inst = api_module.reranker
+        api_module.code_reviewer = CodeReviewer(config.get("knowledge", {}), search, reranker_inst)
+        logger.info("Code reviewer initialized")
+    except Exception as e:
+        logger.warning(f"Code reviewer not available: {e}")
+
+    # Initialize analytics engine
+    try:
+        from analytics.complexity import ComplexityAnalyzer
+        api_module.analytics_engine = ComplexityAnalyzer()
+        logger.info("Analytics engine initialized")
+    except Exception as e:
+        logger.warning(f"Analytics not available: {e}")
+
     # Register webhook router
     try:
         from interface.webhook import router as webhook_router
